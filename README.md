@@ -7,8 +7,8 @@ It reproduces the exact configuration that runs successfully end-to-end.
 
 ## 🧩 Overview
 
-We extract a random 50 kb region from the full H37Rv genome and matching reads from a real BAM to create a lightweight example (`ref_toy.fasta`, `toy_sample.bam`).  
-These files demonstrate variant detection and strain proportion estimation while keeping runtime under a minute.
+We provide a lightweight toy example dataset (ref_toy.fasta and toy_sample.bam) derived from real Mycobacterium tuberculosis H37Rv data.
+This example runs quickly (typically under a minute) and demonstrates SNP detection and strain proportion estimation using the StrainSolver pipeline.
 
 ---
 
@@ -49,7 +49,7 @@ PY
 ---
 
 ## 2️⃣ Repository layout
-
+The tutorial assumes the following directory structure for demonstration:
 ```
 StrainSolver_tutorial/
 ├── README.md
@@ -63,6 +63,25 @@ StrainSolver_tutorial/
 └── output/
 ```
 
+Assumptions:
+
+The reference_genome/ folder contains the reference FASTA used for alignment.
+
+The sample_bam/ folder contains BAM files and their corresponding .bai index files.
+
+The output/ folder stores all generated results (e.g., estimated parameters, SNP tables).
+
+The scripts/ folder contains the StrainSolver pipeline script and any helper utilities.
+
+You can adapt this structure to your own platform (e.g., different directories, drive names, or project paths), but you must update command-line arguments accordingly:
+
+--genome_file → path to your FASTA file
+
+--bam_file_loc → folder containing your BAM files
+
+--output_root → desired output directory
+
+Note: The code assumes that all BAM files and their corresponding .bai index files are located in the same directory (sample_bam/).
 ---
 
 ## 3️⃣ Running StrainSolver
