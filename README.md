@@ -75,13 +75,8 @@ The scripts/ folder contains the StrainSolver pipeline script and any helper uti
 
 You can adapt this structure to your own platform (e.g., different directories, drive names, or project paths), but you must update command-line arguments accordingly:
 
---genome_file → path to your FASTA file
-
---bam_file_loc → folder containing your BAM files
-
---output_root → desired output directory
-
 Note: The code assumes that all BAM files and their corresponding .bai index files are located in the same directory (sample_bam/).
+
 ---
 
 ## 3️⃣ Running StrainSolver
