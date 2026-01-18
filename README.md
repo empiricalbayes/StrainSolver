@@ -123,7 +123,7 @@ This confirms SNP discovery and model fitting completed successfully.
 
 ## 5️⃣ Citation
 
-> Karimnezhad et al., *StrainSolver: An Expectation–Maximization Framework for Strain Proportion Estimation*, 2025.
+> Karimnezhad et al., *StrainSolver: An Expectation–Maximization Framework for Strain Proportion Estimation*, 2026.
 
 ---
 
