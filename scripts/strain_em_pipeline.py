@@ -216,7 +216,7 @@ def run_pipeline(genome_file, bam_file, output_dir, genome_name, genome_len,
 
         crit={"AIC":np.nan,"AICc":np.nan,"BIC":np.nan,"ICL":np.nan}
         if not np.isnan(ll):
-            crit=compute_criteria(ll,(h-1)+h,n_sites,resp=resp)
+            crit = compute_criteria(ll, 2 * h - 2, n_sites, resp=resp)
         results_by_k[h]={"k":h,"pi":pi,"alpha":alpha,"ll":ll,"resp":resp,"crit":crit}
 
     # Save per-k rows
