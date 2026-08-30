@@ -1,0 +1,1770 @@
+
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{microtype}
+\usepackage{caption}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue,
+    urlcolor=blue
+}
+
+\lstdefinestyle{shell}{
+    language=bash,
+    basicstyle=\ttfamily\small,
+    breaklines=true,
+    columns=fullflexible,
+    frame=single,
+    showstringspaces=false
+}
+
+\lstdefinestyle{python}{
+    language=Python,
+    basicstyle=\ttfamily\small,
+    breaklines=true,
+    columns=fullflexible,
+    frame=single,
+    showstringspaces=false
+}
+
+\title{\textbf{StrainSolver User Guide and Model Specification}\\
+BAM, VCF, SNP-panel, Binomial, and Beta-Binomial workflows}
+\author{Technical documentation for the unified StrainSolver pipeline}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+\tableofcontents
+\newpage
+
+\section{Overview}
+
+StrainSolver estimates the number and relative abundances of microbial strains from
+site-wise reference and alternate read counts. The current unified implementation
+supports:
+
+\begin{itemize}[leftmargin=*]
+    \item direct analysis of indexed BAM files;
+    \item direct analysis of VCF, VCF.GZ, VCF.BGZ, or BCF files containing
+          \texttt{FORMAT/AD};
+    \item optional restriction to a predefined SNP panel for either BAM or VCF input;
+    \item optional internal BAM-to-VCF preprocessing with BCFtools;
+    \item a constrained Binomial mixture model;
+    \item a common-dispersion constrained Beta-Binomial mixture model;
+    \item automatic sequential model selection using BIC, AIC, AICc, or ICL;
+    \item a post-selection minimum-component threshold applied to both
+          $\boldsymbol{\pi}$ and $\boldsymbol{\alpha}$;
+    \item timing of preprocessing, site extraction, filtering, model fitting,
+          and total analysis time;
+    \item posterior-weighted Pearson dispersion diagnostics ($\widehat{\phi}$)
+          for the selected Binomial or Beta-Binomial fit.
+\end{itemize}
+
+The two probability vectors are
+\[
+\boldsymbol{\pi}=(\pi_1,\ldots,\pi_m),
+\qquad
+\boldsymbol{\alpha}=(\alpha_1,\ldots,\alpha_m),
+\]
+with
+\[
+\sum_{j=1}^m \pi_j = 1,
+\qquad
+\sum_{j=1}^m \alpha_j = 1.
+\]
+
+Under the strain-specific-marker interpretation used in the manuscript,
+$\pi_j$ represents the relative abundance of strain $j$, whereas $\alpha_j$
+describes the fraction of informative polymorphic sites assigned to component
+$j$.
+
+Strictly, the selected value of $m$ is the number of distinguishable
+allele-frequency components supported by the retained sites. Interpreting those
+components as biological strains relies on informative markers being approximately
+strain specific and on the strain abundances being sufficiently distinguishable.
+Shared mutations can create allele-frequency levels corresponding to sums of strain
+abundances, while within-strain polymorphism can create additional apparent
+components. Therefore, $m$ should be interpreted as a strain count only under the
+identifiability assumptions appropriate to the data and marker set.
+
+
+\section{Installation and Conda environment}
+\label{sec:installation}
+
+A Conda environment is recommended so that the Python dependencies and command-line
+bioinformatics tools can be installed together. From the root of the cloned
+StrainSolver repository, create the supplied environment with
+
+\begin{lstlisting}[style=shell]
+conda env create -f environment.yml
+conda activate strainsolver
+\end{lstlisting}
+
+If the environment has already been created, activate it with
+
+\begin{lstlisting}[style=shell]
+conda activate strainsolver
+\end{lstlisting}
+
+The supplied \texttt{environment.yml} installs Python 3.10 together with NumPy,
+SciPy, Biopython, jenkspy, scikit-learn, pysam, samtools, BCFtools, and BWA.
+The Python-only dependencies are also listed in \texttt{requirements.txt}.
+BCFtools is required when \texttt{--preprocess\_vcf} is used and by the bundled
+tutorial scripts that construct the demonstration VCF. Samtools is useful for
+BAM/reference validation and indexing.
+
+A manual Conda setup can alternatively be created as follows:
+
+\begin{lstlisting}[style=shell]
+conda create -n strainsolver python=3.10 -y
+conda activate strainsolver
+
+conda install -c conda-forge \
+  numpy scipy biopython jenkspy scikit-learn -y
+
+conda install -c bioconda \
+  pysam samtools bcftools bwa -y
+\end{lstlisting}
+
+After installation, verify the program interface with
+
+\begin{lstlisting}[style=shell]
+python scripts/strainsolver.py --help
+\end{lstlisting}
+
+and optionally verify the main Python imports with
+
+\begin{lstlisting}[style=shell]
+python - <<'PY'
+import numpy, scipy, pysam, jenkspy
+from Bio import SeqIO
+from sklearn.cluster import KMeans
+print("StrainSolver dependencies imported successfully")
+PY
+\end{lstlisting}
+
+\section{Program invocation}
+
+Throughout this guide, the StrainSolver repository is assumed to contain the
+main executable script in a \texttt{scripts/} directory with the canonical
+filename
+
+\begin{lstlisting}[style=shell]
+/path/to/StrainSolver/scripts/strainsolver.py
+\end{lstlisting}
+
+Set the script directory once and construct the full script path:
+
+\begin{lstlisting}[style=shell]
+SCRIPT_DIR=/path/to/StrainSolver/scripts
+STRAINSOLVER="$SCRIPT_DIR/strainsolver.py"
+\end{lstlisting}
+
+Replace \texttt{/path/to/StrainSolver} with the location of the cloned or
+installed StrainSolver repository on the user's system. All commands in this
+guide use \texttt{strainsolver.py}; no alternate Python script names are needed.
+
+A typical invocation is
+
+\begin{lstlisting}[style=shell]
+python "$STRAINSOLVER" \\
+  --genome_file REFERENCE.fa \\
+  --bam_file_loc BAM_DIRECTORY \\
+  --output_root OUTPUT_DIRECTORY \\
+  --genome_name CONTIG_NAME
+\end{lstlisting}
+
+Exactly one of \texttt{--bam\_file\_loc} and \texttt{--vcf\_file\_loc} must
+be supplied.
+
+\subsection{Canonical script}
+
+The documented Binomial and common-$\rho$ Beta-Binomial models, sequential
+information-criterion model selection, BAM/VCF/panel workflows, timing output,
+and dispersion diagnostics are all provided by the single canonical program
+\texttt{scripts/strainsolver.py}. This naming convention should also be used in
+the GitHub repository, tutorial, and manuscript-facing documentation.
+\section{Software defaults}
+
+Table~\ref{tab:defaults} lists the command-line defaults in the current unified
+script.
+
+\begin{longtable}{>{\ttfamily}p{0.27\textwidth} p{0.18\textwidth} p{0.45\textwidth}}
+\caption{Current StrainSolver command-line defaults.}
+\label{tab:defaults}\\
+\toprule
+\textnormal{Option} & \textnormal{Default} & \textnormal{Meaning}\\
+\midrule
+\endfirsthead
+\toprule
+\textnormal{Option} & \textnormal{Default} & \textnormal{Meaning}\\
+\midrule
+\endhead
+--model & binomial & Observation model. Alternatives include
+\texttt{beta-binomial}, \texttt{beta\_binomial}, and \texttt{betabinomial}.\\
+--init\_method & jenks & Initialization for the Binomial mixture;
+\texttt{kmeans} is also available.\\
+--criterion & bic & Information criterion used for sequential model selection.
+Alternatives: \texttt{aic}, \texttt{aicc}, and \texttt{icl}.\\
+--max\_k & 4 & Maximum candidate mixture dimension.\\
+--min\_threshold & 0.01 & Minimum allowed value for every selected
+$\pi_j$ and $\alpha_j$.\\
+--alt\_frac\_threshold & 0.05 & Retain a site only when
+$\mathrm{ALT}/(\mathrm{REF}+\mathrm{ALT})$ is strictly greater than this value.\\
+--genome\_len & auto & If omitted, the reference length is read from the FASTA file.\\
+--panel\_file & none & If supplied, analysis is restricted to panel coordinates.\\
+--vcf\_sample & auto & Automatically uses the only sample in a single-sample VCF;
+must be specified for a multi-sample VCF.\\
+--preprocess\_vcf & false & If enabled with BAM input, BCFtools first creates a
+VCF and StrainSolver analyzes that VCF.\\
+--bcftools\_path & bcftools & BCFtools executable used by
+\texttt{--preprocess\_vcf}.\\
+--rho\_min & $10^{-7}$ & Lower bound for common Beta-Binomial dispersion $\rho$.\\
+--rho\_max & 0.5 & Upper bound for common Beta-Binomial dispersion $\rho$.\\
+--rho\_starts & 0.001 0.005 0.02 0.05 & Multi-start values for Beta-Binomial
+optimization.\\
+--bb\_maxiter & 1000 & Maximum L-BFGS-B iterations for each Beta-Binomial
+$\rho$ start.\\
+\bottomrule
+\end{longtable}
+
+\subsection{Settings used in the main manuscript analyses}
+
+The command-line defaults above should be distinguished from the principal
+settings used in the manuscript analyses. The manuscript analyses have generally
+used
+
+\[
+\tau_{\min}=0.05,
+\qquad
+\tau_{\mathrm{AF}}=0.10,
+\qquad
+m_{\max}=4,
+\]
+with BIC and Jenks initialization. Therefore, a manuscript-style command should
+explicitly include
+
+\begin{lstlisting}[style=shell]
+--criterion bic \
+--max_k 4 \
+--min_threshold 0.05 \
+--alt_frac_threshold 0.10 \
+--init_method jenks
+\end{lstlisting}
+
+This avoids unintentionally falling back to the software defaults
+\texttt{0.01} and \texttt{0.05} for the two thresholds.
+
+\subsection{Primary model versus overdispersion sensitivity model}
+
+The manuscript uses the constrained Binomial mixture as the primary StrainSolver
+formulation. The common-dispersion Beta-Binomial model is an optional
+sensitivity/diagnostic extension for assessing extra-Binomial variation; it is not
+automatically substituted for the Binomial model.
+
+The option \texttt{--model} chooses the observation model \emph{before} sequential
+selection of the mixture dimension. Thus, BIC selects $m$ within the chosen
+Binomial or Beta-Binomial formulation. The current script does not automatically
+compare Binomial and Beta-Binomial fits and switch between the two observation
+models. If both formulations are of interest, run them separately and compare the
+resulting $m$, $\boldsymbol{\pi}$, $\boldsymbol{\alpha}$, BIC, residual
+$\widehat{\phi}$, and---for Beta-Binomial---$\widehat{\rho}$.
+
+\section{Input modes}
+
+StrainSolver supports three distinct input pathways. In the manuscript these are
+referred to as \textbf{StrainSolver-BAM}, \textbf{StrainSolver-VCF}, and
+\textbf{StrainSolver-Panel}. They use the same constrained mixture framework but
+differ in how informative allele-count observations are obtained. VCF generation
+is \emph{not} automatic: an intermediate VCF is created only when BAM input is
+supplied together with \texttt{--preprocess\_vcf}.
+
+For an internally generated single-sample VCF, StrainSolver assigns a stable
+sample identifier. A unique BAM \texttt{@RG/SM} value is used when available;
+otherwise the BAM filename stem is used. This prevents an absolute BAM pathname
+from appearing as the VCF sample name when read-group sample metadata are absent.
+
+\begin{center}
+\begin{tabular}{p{0.26\textwidth}p{0.60\textwidth}}
+\toprule
+Command pathway & Behaviour\\
+\midrule
+\texttt{--bam\_file\_loc} & Analyze the BAM directly. No VCF is generated.\\
+\texttt{--bam\_file\_loc} + \texttt{--preprocess\_vcf} & Generate
+\texttt{strainsolver\_input.vcf} with BCFtools and analyze that generated VCF.\\
+\texttt{--vcf\_file\_loc} & Analyze the user-provided VCF/VCF.GZ/BCF directly.
+No replacement VCF is generated.\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+For manuscript terminology, direct whole-genome BAM analysis corresponds to
+StrainSolver-BAM. Analysis of a supplied VCF or of a VCF generated with
+\texttt{--preprocess\_vcf} uses the StrainSolver-VCF analytical pathway.
+StrainSolver-Panel denotes analysis restricted to user-supplied panel coordinates,
+whether the underlying allele counts are obtained from BAM or VCF input.
+
+The workflows need not produce identical retained SNP sets or identical fitted
+results. In the manuscript benchmarks, VCF and panel representations substantially
+reduced preprocessing time relative to whole-genome BAM analysis, and the targeted
+panel frequently improved computational efficiency and abundance estimation. These
+are empirical benchmark results rather than guarantees for every dataset. The panel
+implementation uses only genomic coordinates; it does not use a phylotype catalogue,
+strain labels, or panel-specific genotype probabilities.
+
+The terminal output explicitly reports the selected pathway. For example, direct
+VCF input begins with messages such as
+
+\begin{lstlisting}[style=shell]
+Input mode: user-provided VCF
+VCF file: /path/to/sample.vcf
+Using provided VCF directly; no BAM-to-VCF preprocessing will be performed.
+\end{lstlisting}
+
+whereas BAM-to-VCF preprocessing begins with
+
+\begin{lstlisting}[style=shell]
+Input mode: BAM -> VCF -> StrainSolver
+Source BAM: /path/to/sample.bam
+Generating intermediate VCF with BCFtools...
+\end{lstlisting}
+
+\subsection{Whole-genome BAM mode}
+
+With BAM input and no panel, StrainSolver performs whole-genome polymorphic-site
+discovery using \texttt{pysam}. At each reference position, it counts
+A, C, G, and T observations.
+
+The script contains a hard-coded preliminary support constant
+
+\begin{lstlisting}[style=python]
+SEQUENCE_ERROR = 3
+\end{lstlisting}
+
+A site enters the preliminary polymorphic-site set when more than one nucleotide
+has more than three supporting reads. This constant is not currently exposed as
+a command-line option.
+
+The resulting polymorphic-site counts are saved as
+
+\begin{lstlisting}[style=shell]
+polymorphic_sites.txt
+\end{lstlisting}
+
+inside the sample output directory. If that file already exists and is non-empty,
+the BAM mode reuses it instead of repeating whole-genome pileup. Consequently,
+a clean output directory should be used when measuring true end-to-end BAM
+processing time.
+
+When whole-genome pileup is required, the diagnostics-enabled script reports
+progress at approximately 10\% increments of the reference coordinate range,
+for example \texttt{10.0\%}, \texttt{20.0\%}, and so forth. These percentages
+refer to reference positions traversed by \texttt{pysam.pileup()}, not to the
+fraction of sequencing reads processed. The script also prints the BAM path,
+contig name, and reference length before starting the scan. An indexed BAM is
+required for this operation.
+
+\subsection{Direct VCF mode}
+
+StrainSolver can analyze allele depths directly from VCF, compressed VCF, or BCF.
+When \texttt{--vcf\_file\_loc} is supplied, the provided file is used directly;
+StrainSolver does not create a new VCF in this mode.
+
+Requirements are:
+
+\begin{itemize}[leftmargin=*]
+    \item the VCF must contain at least one sample;
+    \item the selected sample must contain \texttt{FORMAT/AD};
+    \item records must represent nucleotide SNPs;
+    \item the record contig must match \texttt{--genome\_name};
+    \item for multi-sample VCFs, \texttt{--vcf\_sample} must identify the sample.
+\end{itemize}
+
+Reference and alternate allele depths are converted to the same internal
+representation used by BAM mode:
+\[
+(\text{position}, T_i, X_i),
+\]
+where $T_i$ is total reference-plus-alternate depth and $X_i$ is alternate depth.
+
+The extracted VCF site counts are saved as
+
+\begin{lstlisting}[style=shell]
+vcf_polymorphic_sites.txt
+\end{lstlisting}
+
+\subsection{SNP-panel mode}
+
+Use of a SNP panel is optional. A user who wishes to restrict the analysis to a
+predefined set of genomic positions supplies
+
+\begin{lstlisting}[style=shell]
+--panel_file /path/to/PANEL.tsv
+\end{lstlisting}
+
+The same panel option can be used with direct BAM input, user-provided VCF input,
+or BAM-to-VCF preprocessing. If \texttt{--panel\_file} is omitted, StrainSolver
+does not apply a panel restriction and instead uses the genome-wide site source
+appropriate for the selected input pathway.
+
+For \textit{Mycobacterium tuberculosis} analyses using the H37Rv reference
+\texttt{NC\_000962.3}, the StrainSolver repository includes the file
+
+\begin{lstlisting}[style=shell]
+/path/to/StrainSolver/panel/tbtyper_targets_NC000962.tsv
+\end{lstlisting}
+
+This target list is derived from the SNP-barcode resource distributed with
+\textbf{TBtypeR} and uses the same BCFtools target-file format documented by
+TBtypeR. TBtypeR's documentation constructs this form from its
+\texttt{tbt\_panel.tsv.bz2} resource using the chromosome, position, and
+reference/alternate alleles. The bundled StrainSolver copy is provided for
+convenience and reproducibility; the panel itself is not a StrainSolver-derived
+resource. Users should cite TBtypeR when using this panel:
+Munro, Coussens, and Bahlo (2025), \textit{Communications Biology}, 8, 260,
+DOI: 10.1038/s42003-025-07705-9.
+
+\begin{center}
+\begin{tabular}{p{0.29\textwidth}p{0.17\textwidth}p{0.42\textwidth}}
+\toprule
+Input pathway & Panel supplied? & Site source\\
+\midrule
+Direct BAM & No & Whole-genome BAM polymorphic-site discovery.\\
+Direct BAM & Yes & Only predefined panel coordinates are queried from the BAM.\\
+User-provided VCF & No & All eligible SNP records in the VCF are considered.\\
+User-provided VCF & Yes & Only eligible VCF SNP records whose CHROM/POS overlap the panel are retained.\\
+BAM + \texttt{--preprocess\_vcf} & No & All eligible SNP records in the generated VCF are considered.\\
+BAM + \texttt{--preprocess\_vcf} & Yes & The generated VCF is analyzed after restriction to SNP records overlapping the panel.\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The panel is a whitespace- or tab-delimited text file. The first two usable
+columns must contain:
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+Column 1 & reference contig name\\
+Column 2 & 1-based genomic position\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Additional columns are allowed and ignored. Blank lines and lines beginning with
+\texttt{\#} are ignored. A header line may therefore be included if it begins
+with \texttt{\#}.
+
+For example, the bundled TBtypeR-derived target file begins in the form
+
+\begin{lstlisting}[style=shell]
+NC_000962.3    45      G,A
+NC_000962.3    1131    C,A
+NC_000962.3    1534    T,C
+\end{lstlisting}
+
+The third column specifies the reference and alternate alleles for BCFtools/TBtypeR
+use. StrainSolver reads the contig and position from the first two columns and
+ignores this additional allele column.
+
+The contig name must match \texttt{--genome\_name}. Panel coordinates are
+interpreted as 1-based. More generally, the FASTA, BAM/VCF, and panel must refer to
+the same reference coordinate system. For BAM input, the BAM header contig name and
+length should agree with the reference FASTA; simply renaming a FASTA header does
+not correct a length or coordinate-system mismatch.
+
+For BAM+panel analysis, StrainSolver queries only the requested coordinates
+rather than scanning the entire genome. The extracted panel counts are cached as
+
+\begin{lstlisting}[style=shell]
+panel_polymorphic_sites.txt
+panel_polymorphic_sites.meta.txt
+\end{lstlisting}
+
+The cache is reused only when its recorded absolute panel path and contig match
+the current analysis. For VCF+panel analysis, StrainSolver reads the supplied or
+generated VCF and retains only SNP records whose contig and 1-based position are
+present in the panel; records outside the panel are excluded and their count is
+reported in the terminal summary.
+
+\subsection{Internal BAM-to-VCF mode}
+
+The option
+
+\begin{lstlisting}[style=shell]
+--preprocess_vcf
+\end{lstlisting}
+
+is available only when the original input is BAM. It creates an intermediate
+single-sample SNP VCF using BCFtools and then analyzes that VCF with the selected
+StrainSolver model.
+
+The implemented BCFtools workflow is equivalent to
+
+\begin{lstlisting}[style=shell]
+bcftools mpileup BAM \
+  -q 1 -Q 10 -d 10000 \
+  -f REFERENCE.fa \
+  -a FORMAT/AD,FORMAT/DP -Ou \
+| bcftools call -m -A -v -Ou \
+| bcftools view -v snps -Ou \
+| bcftools filter -m x -s LowQual -e 'QUAL<=20' -Ov
+\end{lstlisting}
+
+The generated file is written as
+
+\begin{lstlisting}[style=shell]
+strainsolver_input.vcf
+\end{lstlisting}
+
+inside the sample output directory. This generation occurs only when
+\texttt{--preprocess\_vcf} is explicitly requested. The terminal reports the
+path of the generated VCF before StrainSolver analyzes it. BAM-to-VCF creation
+time is included in the reported total runtime.
+
+\section{Common site filtering}
+
+Regardless of whether counts originate from BAM, VCF, or a panel, the same
+alternate-fraction filter is applied before model fitting.
+
+For each retained polymorphic site,
+\[
+T_i=x_{1}^{(i)}+x_{2}^{(i)},
+\]
+where $x_{1}^{(i)}$ is the count of the reference nucleotide and
+$x_{2}^{(i)}$ is the total count of all non-reference nucleotides.
+
+A site is retained when
+\[
+\frac{x_{2}^{(i)}}{T_i}>\tau_{\mathrm{AF}},
+\]
+where \texttt{--alt\_frac\_threshold} specifies $\tau_{\mathrm{AF}}$.
+The comparison is strict: a site exactly equal to the threshold is not retained.
+
+\section{Binomial observation model}
+
+For $m$ candidate components, StrainSolver models the alternate-read count at
+site $i$ as
+
+\[
+P\!\left(x_{2}^{(i)}\mid T_i\right)
+=
+\sum_{j=1}^{m}
+\alpha_j
+\binom{T_i}{x_{2}^{(i)}}
+\pi_j^{x_{2}^{(i)}}
+(1-\pi_j)^{x_{1}^{(i)}}.
+\]
+
+The constraints are
+\[
+\alpha_j\ge 0,\qquad \sum_{j=1}^{m}\alpha_j=1,
+\]
+and
+\[
+0<\pi_j<1,\qquad \sum_{j=1}^{m}\pi_j=1.
+\]
+
+\subsection{Binomial estimation}
+
+The Binomial model uses an expectation--maximization algorithm.
+
+In the E-step, posterior responsibilities are calculated as
+
+\[
+\gamma_{ij}
+=
+\frac{
+\alpha_j
+\pi_j^{x_{2}^{(i)}}
+(1-\pi_j)^{x_{1}^{(i)}}
+}{
+\sum_{\ell=1}^{m}
+\alpha_{\ell}
+\pi_{\ell}^{x_{2}^{(i)}}
+(1-\pi_{\ell})^{x_{1}^{(i)}}
+}.
+\]
+
+The mixture/site weights are updated by
+
+\[
+\alpha_j
+=
+\frac{1}{n}\sum_{i=1}^{n}\gamma_{ij}.
+\]
+
+The $\boldsymbol{\pi}$ update is solved numerically under the simplex constraint
+using \texttt{scipy.optimize.fsolve}. Thus, the constraint
+$\sum_j\pi_j=1$ is enforced during estimation rather than by post-hoc
+normalization.
+
+The EM algorithm uses a maximum of 300 iterations and a log-likelihood
+convergence tolerance of $10^{-5}$ in the current implementation.
+
+\subsection{Initialization}
+
+The default initialization is Jenks natural breaks:
+
+\begin{lstlisting}[style=shell]
+--init_method jenks
+\end{lstlisting}
+
+K-means initialization is available as
+
+\begin{lstlisting}[style=shell]
+--init_method kmeans
+\end{lstlisting}
+
+If Jenks initialization fails for a particular candidate dimension, the
+implementation attempts K-means initialization.
+
+\section{Beta-Binomial observation model}
+
+The overdispersed model is requested with
+
+\begin{lstlisting}[style=shell]
+--model beta-binomial
+\end{lstlisting}
+
+Conditional on component $j$,
+
+\[
+X_i\mid Z_i=j,T_i
+\sim
+\operatorname{BetaBinomial}(T_i,\pi_j,\rho),
+\]
+where a single dispersion parameter $\rho$ is shared across all mixture
+components.
+
+The Beta distribution parameters are
+
+\[
+a_j=\pi_j\frac{1-\rho}{\rho},
+\qquad
+b_j=(1-\pi_j)\frac{1-\rho}{\rho},
+\]
+which gives
+
+\[
+E(X_i\mid Z_i=j,T_i)=T_i\pi_j
+\]
+and
+\[
+\operatorname{Var}(X_i\mid Z_i=j,T_i)
+=
+T_i\pi_j(1-\pi_j)
+\left[1+(T_i-1)\rho\right].
+\]
+
+As $\rho\rightarrow0$, the variance approaches the ordinary Binomial variance.
+
+\subsection{Beta-Binomial estimation}
+
+The Beta-Binomial model does \emph{not} use the Binomial EM M-step.
+Instead, it directly maximizes the observed-data mixture likelihood.
+
+Both $\boldsymbol{\pi}$ and $\boldsymbol{\alpha}$ are internally represented
+through simplex-preserving transformations, so
+
+\[
+\sum_j\pi_j=1,\qquad \sum_j\alpha_j=1
+\]
+hold throughout optimization.
+
+The common $\rho$ is also transformed so that it remains between
+\texttt{--rho\_min} and \texttt{--rho\_max}.
+
+Optimization uses L-BFGS-B with multiple starting values for $\rho$.
+By default,
+
+\[
+\rho_{\text{start}}
+\in
+\{0.001,0.005,0.02,0.05\}.
+\]
+
+For each start, the program maximizes the observed-data likelihood and retains
+the finite solution with the largest log-likelihood.
+
+The preferred starting values for $\boldsymbol{\pi}$ and
+$\boldsymbol{\alpha}$ come from the corresponding fitted Binomial model. If
+that initialization is unavailable, the implementation falls back to
+allele-frequency quantiles for $\boldsymbol{\pi}$ and equal values for
+$\boldsymbol{\alpha}$.
+
+\section{Automatic sequential model selection}
+
+StrainSolver does not fit every possible value of $m$ and then simply take a
+global minimum. Instead, it uses sequential information-criterion stopping.
+
+With the default
+
+\begin{lstlisting}[style=shell]
+--max_k 4
+\end{lstlisting}
+
+the sequence is conceptually
+
+\[
+m=2\rightarrow3\rightarrow4.
+\]
+
+The procedure is:
+
+\begin{enumerate}[leftmargin=*]
+    \item fit the $m=2$ model;
+    \item calculate the requested information criterion;
+    \item fit $m=3$ only if the procedure has not already stopped;
+    \item continue to the larger model only when the criterion strictly decreases;
+    \item stop at the first non-improvement and retain the preceding model.
+\end{enumerate}
+
+For BIC, for example, if
+
+\[
+\mathrm{BIC}_{2}=8000,\qquad
+\mathrm{BIC}_{3}=7700,\qquad
+\mathrm{BIC}_{4}=7750,
+\]
+
+then BIC improves from $m=2$ to $m=3$ but not from $m=3$ to $m=4$.
+The selected model is therefore $m=3$.
+
+The log will contain messages such as
+
+\begin{lstlisting}[style=shell]
+[sequential] k=2: BIC=8000.000000
+[sequential] k=3: BIC=7700.000000
+[sequential] BIC improved from 8000.000000 to 7700.000000; continuing with k=3.
+[sequential] k=4: BIC=7750.000000
+[sequential] BIC did not improve at k=4 (...); stopping and selecting k=3.
+\end{lstlisting}
+
+The procedure also stops if a candidate model cannot be fitted, if its
+criterion is non-finite, or if the number of distinct observed allele-frequency
+values is smaller than the candidate number of components.
+
+\subsection{Information-criterion parameter counts}
+
+Because both probability vectors satisfy simplex constraints, the Binomial
+model has
+
+\[
+p_{\mathrm{Bin}}=(m-1)+(m-1)=2m-2
+\]
+
+free parameters.
+
+The common-$\rho$ Beta-Binomial model has one additional parameter:
+
+\[
+p_{\mathrm{BB}}=2m-1.
+\]
+
+Thus, when BIC is used,
+
+\[
+\mathrm{BIC}_{\mathrm{Bin}}
+=
+-2\ell_{\mathrm{Bin}}+(2m-2)\log n,
+\]
+
+whereas
+
+\[
+\mathrm{BIC}_{\mathrm{BB}}
+=
+-2\ell_{\mathrm{BB}}+(2m-1)\log n.
+\]
+
+The script also computes AIC, AICc, and ICL for every evaluated candidate
+model and writes them to the model-selection table. The value of
+\texttt{--criterion} determines which one controls sequential stopping.
+
+\section{Minimum-component threshold and fallback}
+
+After sequential model selection, StrainSolver applies
+
+\begin{lstlisting}[style=shell]
+--min_threshold VALUE
+\end{lstlisting}
+
+to \emph{both} fitted parameter vectors.
+
+The selected model is considered unacceptable if
+
+\[
+\min_j\pi_j < \tau_{\min}
+\]
+or
+\[
+\min_j\alpha_j < \tau_{\min}.
+\]
+
+If a selected model violates the threshold, StrainSolver falls back to the
+already-fitted model with one fewer component.
+
+For example, suppose sequential BIC selects $m=3$, but
+
+\[
+\widehat{\boldsymbol{\pi}}
+=
+(0.03,0.27,0.70)
+\]
+and \texttt{--min\_threshold 0.05}. The $m=3$ model is rejected and
+StrainSolver returns the already-fitted $m=2$ solution.
+
+Importantly, StrainSolver does \emph{not} delete the small component from the
+$m=3$ fit and renormalize the remaining components. It returns a separately
+fitted lower-dimensional model.
+
+If the $m=2$ solution itself fails the threshold, the program can collapse the
+sample to $m=1$.
+
+\section{Output files}
+
+Each sample receives its own output directory.
+
+\subsection{\texttt{estimated\_parameters.txt}}
+
+For a Binomial fit, a typical file is
+
+\begin{lstlisting}[style=shell]
+haplotypes: 2
+pi: 0.24857085    0.75142915
+alpha: 0.41243048 0.58756952
+n_sites: 2418
+model: binomial
+phi: 0.9654847878
+note: phi is a Pearson residual-dispersion diagnostic; rho is only estimated with --model beta-binomial
+\end{lstlisting}
+
+For a Beta-Binomial fit:
+
+\begin{lstlisting}[style=shell]
+haplotypes: 2
+pi: 0.24857085    0.75142915
+alpha: 0.41243048 0.58756952
+n_sites: 2418
+model: beta-binomial
+phi: 0.9244421920
+rho: 0.0135391395
+\end{lstlisting}
+
+The original first four lines are retained for compatibility with downstream
+parsers. The selected-model Pearson residual-dispersion diagnostic
+$\widehat{\phi}$ is written for both observation models when $m\ge2$, whereas
+$\rho$ is estimated and written only for the Beta-Binomial model.
+
+If the analysis collapses to one component, the file also includes
+
+\begin{lstlisting}[style=shell]
+note: no mixture detected (collapsed to k=1)
+\end{lstlisting}
+
+\subsection{\texttt{model\_selection\_table.tsv}}
+
+The model-selection table contains one row for each candidate model that was
+actually evaluated before sequential stopping. Its columns are
+
+\begin{lstlisting}[style=shell]
+k
+ll
+AIC
+AICc
+BIC
+ICL
+n_sites
+model
+rho
+optimizer_success
+optimizer_iterations
+optimizer_message
+\end{lstlisting}
+
+For the Binomial model, \texttt{rho} is blank and the optimizer message is
+reported as \texttt{EM}. For the Beta-Binomial model, the table reports the
+estimated common $\rho$ and L-BFGS-B diagnostics.
+
+\subsection{\texttt{dispersion\_diagnostics.txt}}
+
+The diagnostics-enabled script writes one additional file for the final
+selected model:
+
+\begin{lstlisting}[style=shell]
+dispersion_diagnostics.txt
+\end{lstlisting}
+
+For a selected model with $m\ge2$, the file contains
+
+\begin{lstlisting}[style=shell]
+model=
+m=
+n_sites=
+n_parameters=
+pi=
+alpha=
+dispersion_df=
+dispersion_numerator=
+phi=
+rho=
+ll=
+AIC=
+AICc=
+BIC=
+ICL=
+min_pi=
+min_alpha=
+\end{lstlisting}
+
+The reported Pearson-type dispersion statistic is
+\[
+\widehat{\phi}
+=
+\frac{
+\sum_i\sum_j \gamma_{ij}
+\dfrac{(X_i-T_i\pi_j)^2}{V_{ij}}
+}{n-p},
+\]
+where $\gamma_{ij}$ is the posterior responsibility for component $j$. For the
+Binomial model,
+\[
+V_{ij}=T_i\pi_j(1-\pi_j),
+\qquad p=2m-2,
+\]
+and for the common-$\rho$ Beta-Binomial model,
+\[
+V_{ij}=T_i\pi_j(1-\pi_j)\{1+(T_i-1)\rho\},
+\qquad p=2m-1.
+\]
+
+The file also records the full selected-model vectors \texttt{pi=} and
+\texttt{alpha=} in addition to their minimum components. Therefore,
+$\widehat{\phi}$ should be interpreted as a residual diagnostic
+\emph{after accounting for the variance assumed by the selected model}. The
+Beta-Binomial file additionally reports the fitted common $\rho$. Values of
+$\widehat{\phi}$ near one are broadly consistent with the variance used by the
+fitted model, whereas substantially larger values indicate residual variation
+not captured by that variance specification. It should not be interpreted as a
+second fitted dispersion parameter competing with $\rho$.
+
+In terminal output, Binomial mode labels $\widehat{\phi}$ as a residual-dispersion
+check and explicitly states that the Beta-Binomial dispersion parameter
+$\rho$ is not estimated. Beta-Binomial mode prints a compact summary containing
+$m$, the complete $\boldsymbol{\pi}$ and $\boldsymbol{\alpha}$ vectors,
+$\widehat{\phi}$, $\rho$, and BIC.
+
+For a final $m=1$ fallback, $\widehat{\phi}$ and $\rho$ are intentionally
+reported as undefined (\texttt{nan}); the diagnostic is intended for fitted
+mixture models with $m\ge2$.
+
+Because BAM, VCF, and panel workflows can retain different sets of informative
+sites, their dispersion statistics are diagnostics for different observation sets.
+Comparisons of $\widehat{\phi}$ or $\widehat{\rho}$ across workflows should
+therefore be interpreted together with the corresponding \texttt{n\_sites}, site
+source, thresholds, and selected model rather than as if all three workflows had
+been fit to an identical allele-count table.
+
+\subsection{\texttt{strain\_snps.txt}}
+
+When the selected model has $m\ge2$, each retained site is assigned to the
+component with the largest posterior responsibility. Genomic positions in this
+user-facing file are reported as \textbf{1-based coordinates}, consistent with
+VCF and panel conventions. The resulting assignments are written to
+
+\begin{lstlisting}[style=shell]
+strain_snps.txt
+\end{lstlisting}
+
+For backward compatibility and cache reuse, the intermediate files
+\texttt{polymorphic\_sites.txt}, \texttt{panel\_polymorphic\_sites.txt}, and
+\texttt{vcf\_polymorphic\_sites.txt} retain StrainSolver's historical 0-based
+internal coordinates. They should not be interpreted as VCF-style position tables.
+
+\subsection{\texttt{timing.txt}}
+
+The timing file records, as applicable,
+
+\begin{lstlisting}[style=shell]
+model=
+input_type=
+input_file=
+vcf_sample=
+generated_vcf=
+site_mode=
+vcf_creation_seconds=
+panel_file=
+n_sites=
+site_extraction_seconds=
+filtering_seconds=
+model_fitting_seconds=
+total_seconds=
+\end{lstlisting}
+
+This permits direct decomposition of runtime into site acquisition and model
+fitting.
+
+\section{Command examples}
+
+The examples below use the H37Rv reference
+
+\begin{lstlisting}[style=shell]
+REF=/home/ali/strain/sim_noindels/banks/fa/H37Rv.fa
+CONTIG=NC_000962.3
+SCRIPT_DIR=/path/to/StrainSolver/scripts
+STRAINSOLVER="$SCRIPT_DIR/strainsolver.py"
+\end{lstlisting}
+
+and manuscript settings
+
+\begin{lstlisting}[style=shell]
+--criterion bic --max_k 4 \
+--min_threshold 0.05 \
+--alt_frac_threshold 0.10 \
+--init_method jenks
+\end{lstlisting}
+
+\subsection{Example 1: BAM + Binomial}
+
+\begin{lstlisting}[style=shell]
+python "$STRAINSOLVER" \
+  --genome_file "$REF" \
+  --bam_file_loc /path/to/bam_directory \
+  --output_root /path/to/output/binomial_bam \
+  --genome_name "$CONTIG" \
+  --model binomial \
+  --criterion bic \
+  --max_k 4 \
+  --min_threshold 0.05 \
+  --alt_frac_threshold 0.10 \
+  --init_method jenks
+\end{lstlisting}
+
+This performs whole-genome BAM pileup, site filtering, constrained Binomial
+mixture fitting, and sequential BIC selection.
+
+\subsection{Example 2: BAM + Beta-Binomial}
+
+\begin{lstlisting}[style=shell]
+python "$STRAINSOLVER" \
+  --genome_file "$REF" \
+  --bam_file_loc /path/to/bam_directory \
+  --output_root /path/to/output/betabinomial_bam \
+  --genome_name "$CONTIG" \
+  --model beta-binomial \
+  --criterion bic \
+  --max_k 4 \
+  --min_threshold 0.05 \
+  --alt_frac_threshold 0.10 \
+  --init_method jenks
+\end{lstlisting}
+
+The input processing is identical to Example~1; only the observation model and
+parameter fitting change.
+
+\subsection{Example 3: direct VCF + Binomial}
+
+\begin{lstlisting}[style=shell]
+python "$STRAINSOLVER" \
+  --genome_file "$REF" \
+  --vcf_file_loc /path/to/vcf_directory \
+  --output_root /path/to/output/binomial_vcf \
+  --genome_name "$CONTIG" \
+  --model binomial \
+  --criterion bic \
+  --max_k 4 \
+  --min_threshold 0.05 \
+  --alt_frac_threshold 0.10
+\end{lstlisting}
+
+The VCF must contain \texttt{FORMAT/AD}.
+
+\subsection{Example 4: direct VCF + Beta-Binomial}
+
+\begin{lstlisting}[style=shell]
+python "$STRAINSOLVER" \
+  --genome_file "$REF" \
+  --vcf_file_loc /path/to/vcf_directory \
+  --output_root /path/to/output/betabinomial_vcf \
+  --genome_name "$CONTIG" \
+  --model beta-binomial \
+  --criterion bic \
+  --max_k 4 \
+  --min_threshold 0.05 \
+  --alt_frac_threshold 0.10
+\end{lstlisting}
+
+\subsection{Example 5: select one sample from a multi-sample VCF}
+
+\begin{lstlisting}[style=shell]
+python "$STRAINSOLVER" \
+  --genome_file "$REF" \
+  --vcf_file_loc /path/to/vcf_directory \
+  --vcf_sample SAMPLE_001 \
+  --output_root /path/to/output/vcf_sample001 \
+  --genome_name "$CONTIG" \
+  --model binomial
+\end{lstlisting}
+
+\subsection{Example 6: BAM + H37Rv TBtypeR panel + Binomial}
+
+\begin{lstlisting}[style=shell]
+PANEL=/path/to/StrainSolver/panel/tbtyper_targets_NC000962.tsv
+
+python "$STRAINSOLVER" \
+  --genome_file "$REF" \
+  --bam_file_loc /path/to/bam_directory \
+  --panel_file "$PANEL" \
+  --output_root /path/to/output/binomial_panel \
+  --genome_name "$CONTIG" \
+  --model binomial \
+  --criterion bic \
+  --max_k 4 \
+  --min_threshold 0.05 \
+  --alt_frac_threshold 0.10
+\end{lstlisting}
+
+Only the coordinates in the panel are queried from the BAM.
+
+\subsection{Example 7: BAM + panel + Beta-Binomial}
+
+\begin{lstlisting}[style=shell]
+PANEL=/path/to/StrainSolver/panel/tbtyper_targets_NC000962.tsv
+
+python "$STRAINSOLVER" \
+  --genome_file "$REF" \
+  --bam_file_loc /path/to/bam_directory \
+  --panel_file "$PANEL" \
+  --output_root /path/to/output/betabinomial_panel \
+  --genome_name "$CONTIG" \
+  --model beta-binomial \
+  --criterion bic \
+  --max_k 4 \
+  --min_threshold 0.05 \
+  --alt_frac_threshold 0.10
+\end{lstlisting}
+
+\subsection{Example 8: VCF + panel + Beta-Binomial}
+
+\begin{lstlisting}[style=shell]
+python "$STRAINSOLVER" \
+  --genome_file "$REF" \
+  --vcf_file_loc /path/to/vcf_directory \
+  --panel_file "$PANEL" \
+  --output_root /path/to/output/betabinomial_vcf_panel \
+  --genome_name "$CONTIG" \
+  --model beta-binomial \
+  --criterion bic \
+  --max_k 4 \
+  --min_threshold 0.05 \
+  --alt_frac_threshold 0.10
+\end{lstlisting}
+
+This retains only VCF records whose CHROM/POS occurs in the supplied panel.
+
+\subsection{Example 9: BAM-to-VCF + Binomial}
+
+\begin{lstlisting}[style=shell]
+python "$STRAINSOLVER" \
+  --genome_file "$REF" \
+  --bam_file_loc /path/to/bam_directory \
+  --preprocess_vcf \
+  --bcftools_path bcftools \
+  --output_root /path/to/output/bam_to_vcf_binomial \
+  --genome_name "$CONTIG" \
+  --model binomial \
+  --criterion bic \
+  --max_k 4 \
+  --min_threshold 0.05 \
+  --alt_frac_threshold 0.10
+\end{lstlisting}
+
+The reported total runtime includes BCFtools VCF creation.
+
+\subsection{Example 10: BAM-to-VCF + Beta-Binomial}
+
+\begin{lstlisting}[style=shell]
+python "$STRAINSOLVER" \
+  --genome_file "$REF" \
+  --bam_file_loc /path/to/bam_directory \
+  --preprocess_vcf \
+  --bcftools_path bcftools \
+  --output_root /path/to/output/bam_to_vcf_betabinomial \
+  --genome_name "$CONTIG" \
+  --model beta-binomial \
+  --criterion bic \
+  --max_k 4 \
+  --min_threshold 0.05 \
+  --alt_frac_threshold 0.10
+\end{lstlisting}
+
+\subsection{Example 11: change Beta-Binomial dispersion starts}
+
+\begin{lstlisting}[style=shell]
+python "$STRAINSOLVER" \
+  --genome_file "$REF" \
+  --bam_file_loc /path/to/bam_directory \
+  --output_root /path/to/output/bb_custom_rho \
+  --genome_name "$CONTIG" \
+  --model beta-binomial \
+  --rho_starts 0.0005 0.001 0.005 0.02 0.05 0.10 \
+  --rho_min 1e-7 \
+  --rho_max 0.5 \
+  --bb_maxiter 1500
+\end{lstlisting}
+
+\subsection{Example 12: use AICc rather than BIC}
+
+\begin{lstlisting}[style=shell]
+python "$STRAINSOLVER" \
+  --genome_file "$REF" \
+  --bam_file_loc /path/to/bam_directory \
+  --output_root /path/to/output/aicc_run \
+  --genome_name "$CONTIG" \
+  --model binomial \
+  --criterion aicc \
+  --max_k 4
+\end{lstlisting}
+
+The sequential stopping rule is unchanged; only the criterion used to decide
+whether the next model improves is different.
+
+\subsection{Example 13: exact software-default analysis}
+
+Because the default model is Binomial, the following minimal command uses
+Jenks initialization, BIC, $m_{\max}=4$, \texttt{min\_threshold=0.01}, and
+\texttt{alt\_frac\_threshold=0.05}:
+
+\begin{lstlisting}[style=shell]
+python "$STRAINSOLVER" \
+  --genome_file "$REF" \
+  --bam_file_loc /path/to/bam_directory \
+  --output_root /path/to/output/default_run \
+  --genome_name "$CONTIG"
+\end{lstlisting}
+
+
+
+\section{Reproducible bundled toy example}
+\label{sec:toy-example}
+
+The repository contains a self-contained 100-kb toy dataset that can be used to
+verify a new StrainSolver installation and exercise every supported BAM, VCF,
+and panel pathway. The bundled files are
+
+\begin{lstlisting}[style=shell]
+tutorial/reference_genome/ref_toy.fasta
+tutorial/sample_bam/toy_sample.bam
+tutorial/sample_bam/toy_sample.bam.bai
+\end{lstlisting}
+
+The FASTA and BAM use the same contig,
+\texttt{ref\_toy:17767-117766}, with length 100,000 bp. This matching coordinate
+system is essential: BAM, FASTA, VCF, and panel coordinates used in a given
+analysis must refer to the same reference sequence.
+
+\subsection{Create and activate the environment}
+
+From the repository root, run
+
+\begin{lstlisting}[style=shell]
+conda env create -f environment.yml
+conda activate strainsolver
+\end{lstlisting}
+
+If the environment already exists, only \texttt{conda activate strainsolver} is
+needed.
+
+\subsection{Run all toy workflows}
+
+The simplest reproducibility test is
+
+\begin{lstlisting}[style=shell]
+bash tutorial/scripts/run_all_toy_modes.sh
+\end{lstlisting}
+
+The runner first verifies FASTA/BAM reference compatibility, constructs a toy VCF
+and toy SNP panel, removes any previous toy output directory, and then runs:
+
+\begin{enumerate}[leftmargin=*]
+    \item direct BAM + Binomial;
+    \item user-provided VCF + Binomial;
+    \item BAM $\rightarrow$ internally generated VCF + Binomial;
+    \item BAM + panel + Binomial;
+    \item user-provided VCF + panel + Binomial;
+    \item BAM $\rightarrow$ generated VCF + panel + Binomial; and
+    \item direct BAM + Beta-Binomial as an overdispersion sensitivity analysis.
+\end{enumerate}
+
+Outputs are created under \texttt{tutorial/output/}.
+
+\subsection{Representative individual commands}
+
+The all-in-one runner executes ordinary StrainSolver commands. To run selected
+workflows individually, define the paths from the repository root:
+
+\begin{lstlisting}[style=shell]
+STRAINSOLVER="$PWD/scripts/strainsolver.py"
+REF="$PWD/tutorial/reference_genome/ref_toy.fasta"
+BAM_DIR="$PWD/tutorial/sample_bam"
+VCF_DIR="$PWD/tutorial/sample_vcf"
+PANEL="$PWD/tutorial/panel/toy_panel.tsv"
+CONTIG='ref_toy:17767-117766'
+\end{lstlisting}
+
+For VCF or panel examples, first construct the toy VCF and panel:
+
+\begin{lstlisting}[style=shell]
+bash tutorial/scripts/make_toy_panel.sh
+\end{lstlisting}
+
+\paragraph{Direct BAM + Binomial.}
+
+\begin{lstlisting}[style=shell]
+python "$STRAINSOLVER" \
+  --genome_file "$REF" \
+  --bam_file_loc "$BAM_DIR" \
+  --output_root "$PWD/tutorial/output_manual/01_bam" \
+  --genome_name "$CONTIG" \
+  --criterion bic \
+  --max_k 4 \
+  --min_threshold 0.05 \
+  --alt_frac_threshold 0.10 \
+  --init_method jenks \
+  --model binomial
+\end{lstlisting}
+
+\paragraph{User-provided VCF + Binomial.}
+
+\begin{lstlisting}[style=shell]
+python "$STRAINSOLVER" \
+  --genome_file "$REF" \
+  --vcf_file_loc "$VCF_DIR" \
+  --output_root "$PWD/tutorial/output_manual/02_vcf" \
+  --genome_name "$CONTIG" \
+  --criterion bic \
+  --max_k 4 \
+  --min_threshold 0.05 \
+  --alt_frac_threshold 0.10 \
+  --init_method jenks \
+  --model binomial
+\end{lstlisting}
+
+\paragraph{BAM $\rightarrow$ VCF + Binomial.}
+
+\begin{lstlisting}[style=shell]
+python "$STRAINSOLVER" \
+  --genome_file "$REF" \
+  --bam_file_loc "$BAM_DIR" \
+  --output_root "$PWD/tutorial/output_manual/03_bam_to_vcf" \
+  --genome_name "$CONTIG" \
+  --preprocess_vcf \
+  --criterion bic \
+  --max_k 4 \
+  --min_threshold 0.05 \
+  --alt_frac_threshold 0.10 \
+  --init_method jenks \
+  --model binomial
+\end{lstlisting}
+
+\paragraph{BAM + panel + Binomial.}
+
+\begin{lstlisting}[style=shell]
+python "$STRAINSOLVER" \
+  --genome_file "$REF" \
+  --bam_file_loc "$BAM_DIR" \
+  --output_root "$PWD/tutorial/output_manual/04_bam_panel" \
+  --genome_name "$CONTIG" \
+  --panel_file "$PANEL" \
+  --criterion bic \
+  --max_k 4 \
+  --min_threshold 0.05 \
+  --alt_frac_threshold 0.10 \
+  --init_method jenks \
+  --model binomial
+\end{lstlisting}
+
+\paragraph{Direct BAM + Beta-Binomial.}
+
+\begin{lstlisting}[style=shell]
+python "$STRAINSOLVER" \
+  --genome_file "$REF" \
+  --bam_file_loc "$BAM_DIR" \
+  --output_root "$PWD/tutorial/output_manual/07_beta_binomial" \
+  --genome_name "$CONTIG" \
+  --criterion bic \
+  --max_k 4 \
+  --min_threshold 0.05 \
+  --alt_frac_threshold 0.10 \
+  --init_method jenks \
+  --model beta-binomial
+\end{lstlisting}
+
+Full editable commands for all seven workflows are also provided in the
+\texttt{examples/} directory.
+
+\subsection{Validated reference results}
+\label{sec:toy-reference-results}
+
+Table~\ref{tab:toy-reference} gives the validated results obtained with
+\texttt{tutorial/scripts/run\_all\_toy\_modes.sh}. The table is intended as an
+installation and reproducibility check, not as a benchmark of scientific
+accuracy. The toy dataset is deliberately small.
+
+\begin{longtable}{p{0.19\textwidth} r r p{0.18\textwidth} p{0.18\textwidth} r r r}
+\caption{Validated reference results for the bundled StrainSolver toy example.}
+\label{tab:toy-reference}\\
+\toprule
+Workflow & Sites & $m$ & $\widehat{\boldsymbol{\pi}}$ & $\widehat{\boldsymbol{\alpha}}$ & $\widehat{\phi}$ & $\widehat{\rho}$ & BIC\\
+\midrule
+\endfirsthead
+\toprule
+Workflow & Sites & $m$ & $\widehat{\boldsymbol{\pi}}$ & $\widehat{\boldsymbol{\alpha}}$ & $\widehat{\phi}$ & $\widehat{\rho}$ & BIC\\
+\midrule
+\endhead
+Direct BAM & 40 & 2 & (0.3953, 0.6047) & (0.4082, 0.5918) & 1.0364 & -- & 203.229\\
+User VCF & 40 & 2 & (0.4071, 0.5929) & (0.3562, 0.6438) & 0.9799 & -- & 197.402\\
+BAM $\rightarrow$ VCF & 40 & 2 & (0.4071, 0.5929) & (0.3562, 0.6438) & 0.9799 & -- & 197.402\\
+BAM + panel & 38 & 2 & (0.4093, 0.5907) & (0.3247, 0.6753) & 1.0182 & -- & 187.387\\
+VCF + panel & 40 & 2 & (0.4071, 0.5929) & (0.3562, 0.6438) & 0.9799 & -- & 197.402\\
+BAM $\rightarrow$ VCF + panel & 40 & 2 & (0.4071, 0.5929) & (0.3562, 0.6438) & 0.9799 & -- & 197.402\\
+Beta-Binomial BAM & 40 & 2 & (0.3979, 0.6021) & (0.4049, 0.5951) & 1.0448 & 0.0030 & 206.892\\
+\bottomrule
+\end{longtable}
+
+With the bundled data and documented settings, the retained site counts and
+selected $m$ should match the table. The fitted values should agree approximately
+to the displayed rounding. Very small floating-point differences may occur across
+NumPy/SciPy or operating-system versions. Runtime is deliberately excluded from
+the reference table because it depends on hardware and system load.
+
+The exact reference values are stored in
+\texttt{tutorial/reference\_results.tsv}. Users can perform an automated check with
+
+\begin{lstlisting}[style=shell]
+python tutorial/scripts/verify_toy_results.py
+\end{lstlisting}
+
+A successful check reports \texttt{PASS} for all seven workflows. The verifier
+checks the retained site count, selected component count, $\boldsymbol{\pi}$,
+$\boldsymbol{\alpha}$, $\widehat{\phi}$, $\widehat{\rho}$ when applicable, and BIC.
+
+\subsection{Example output files}
+
+For the direct BAM run, the principal output directory is
+
+\begin{lstlisting}[style=shell]
+tutorial/output/01_bam/toy_sample/
+|-- estimated_parameters.txt
+|-- model_selection_table.tsv
+|-- dispersion_diagnostics.txt
+|-- polymorphic_sites.txt
+|-- strain_snps.txt
+`-- timing.txt
+\end{lstlisting}
+
+The validated \texttt{estimated\_parameters.txt} is approximately
+
+\begin{lstlisting}[style=shell]
+haplotypes: 2
+pi: 0.39530683    0.60469317
+alpha: 0.40824347    0.59175653
+n_sites: 40
+model: binomial
+phi: 1.0364095449
+\end{lstlisting}
+
+For the same direct BAM analysis, the first two fitted rows of
+\texttt{model\_selection\_table.tsv} are approximately
+
+\begin{lstlisting}[style=shell]
+k  ll          AIC         AICc        BIC         ICL         n_sites model
+2 -97.925721  199.851442  200.175766  203.229201  171.762722  40      binomial
+3 -97.917141  203.834281  204.977138  210.589799  178.459810  40      binomial
+\end{lstlisting}
+
+Because BIC is lower for $m=2$ than for $m=3$, the sequential BIC procedure
+selects two components and stops. The complete table also contains the
+\texttt{rho} and optimizer-status fields.
+
+For the Beta-Binomial BAM run, the analogous file additionally reports
+$\widehat{\rho}$:
+
+\begin{lstlisting}[style=shell]
+haplotypes: 2
+pi: 0.39791141    0.60208859
+alpha: 0.40488603    0.59511397
+n_sites: 40
+model: beta-binomial
+phi: 1.0447649488
+rho: 0.0029705935
+\end{lstlisting}
+
+The toy VCFs use the stable sample identifier \texttt{toy\_sample}.
+User-facing positions in \texttt{strain\_snps.txt} are 1-based, consistent with
+VCF and panel conventions. The cache/intermediate site files retain the historical
+0-based internal coordinate convention for backward compatibility.
+
+\section{Recommended commands for reproducible manuscript analyses}
+
+For the principal Binomial workflow:
+
+\begin{lstlisting}[style=shell]
+python "$STRAINSOLVER" \
+  --genome_file "$REF" \
+  --bam_file_loc /path/to/bam_directory \
+  --output_root /path/to/output/strainsolver_binomial \
+  --genome_name "$CONTIG" \
+  --model binomial \
+  --criterion bic \
+  --max_k 4 \
+  --min_threshold 0.05 \
+  --alt_frac_threshold 0.10 \
+  --init_method jenks
+\end{lstlisting}
+
+For the corresponding Beta-Binomial sensitivity analysis:
+
+\begin{lstlisting}[style=shell]
+python "$STRAINSOLVER" \
+  --genome_file "$REF" \
+  --bam_file_loc /path/to/bam_directory \
+  --output_root /path/to/output/strainsolver_betabinomial \
+  --genome_name "$CONTIG" \
+  --model beta-binomial \
+  --criterion bic \
+  --max_k 4 \
+  --min_threshold 0.05 \
+  --alt_frac_threshold 0.10 \
+  --init_method jenks \
+  --rho_starts 0.001 0.005 0.02 0.05
+\end{lstlisting}
+
+Using different output roots is recommended so that Binomial and
+Beta-Binomial results are never overwritten or confused.
+
+\section{Quick one-sample validation and final script selection}
+
+Before launching a full simulation or 195-sample analysis, it is useful to run
+one previously analyzed BAM through both unified scripts using exactly the same
+settings. The fastest check reuses an existing \texttt{polymorphic\_sites.txt}
+so that the comparison focuses on model fitting rather than BAM pileup.
+
+Suppose \texttt{SAMPLE} is one BAM and \texttt{OLDPOLY} is the corresponding
+previously generated \texttt{polymorphic\_sites.txt}:
+
+\begin{lstlisting}[style=shell]
+REF=/home/ali/strain/sim_noindels/banks/fa/H37Rv.fa
+CONTIG=NC_000962.3
+SAMPLE=/path/to/one_sample.bam
+NAME=$(basename "$SAMPLE" .bam)
+OLDPOLY=/path/to/previous/$NAME/polymorphic_sites.txt
+
+mkdir -p /tmp/ss_one_input
+ln -sf "$SAMPLE" /tmp/ss_one_input/"$NAME.bam"
+
+mkdir -p /tmp/ss_old/"$NAME" /tmp/ss_disp/"$NAME"
+cp "$OLDPOLY" /tmp/ss_old/"$NAME"/polymorphic_sites.txt
+cp "$OLDPOLY" /tmp/ss_disp/"$NAME"/polymorphic_sites.txt
+\end{lstlisting}
+
+Then use the canonical StrainSolver script to compare the Binomial and
+Beta-Binomial observation models while keeping the input data and all other
+settings fixed:
+
+\begin{lstlisting}[style=shell]
+SCRIPT_DIR=/path/to/StrainSolver/scripts
+STRAINSOLVER="$SCRIPT_DIR/strainsolver.py"
+
+COMMON="--genome_file $REF --bam_file_loc /tmp/ss_one_input \\
+--genome_name $CONTIG --criterion bic --max_k 4 \\
+--min_threshold 0.05 --alt_frac_threshold 0.10 --init_method jenks"
+
+python "$STRAINSOLVER" \\
+  $COMMON --model binomial --output_root /tmp/ss_binomial
+
+python "$STRAINSOLVER" \\
+  $COMMON --model beta-binomial --output_root /tmp/ss_betabinomial
+\end{lstlisting}
+
+Inspect the selected $m$, $\boldsymbol{\pi}$, $\boldsymbol{\alpha}$, BIC, and
+$\widehat{\phi}$ for both models; for the Beta-Binomial fit also inspect
+$\rho$. For example:
+
+\begin{lstlisting}[style=shell]
+cat /tmp/ss_binomial/$NAME/estimated_parameters.txt
+cat /tmp/ss_binomial/$NAME/dispersion_diagnostics.txt
+
+cat /tmp/ss_betabinomial/$NAME/estimated_parameters.txt
+cat /tmp/ss_betabinomial/$NAME/dispersion_diagnostics.txt
+\end{lstlisting}
+
+This comparison tests whether allowing extra-Binomial variation changes
+strain-number selection or abundance estimates for the same retained SNP data.
+Because a single canonical program is used, differences between the two runs
+reflect the selected observation model rather than differences between script
+versions.
+
+\section{Runtime benchmarking considerations}
+
+For a fair end-to-end BAM benchmark:
+
+\begin{enumerate}[leftmargin=*]
+    \item use a fresh output directory so that
+          \texttt{polymorphic\_sites.txt} cannot be reused;
+    \item run samples under the same computational conditions;
+    \item record \texttt{total\_seconds} from \texttt{timing.txt};
+    \item inspect \texttt{site\_extraction\_seconds} and
+          \texttt{model\_fitting\_seconds} separately;
+    \item if using \texttt{--preprocess\_vcf}, retain
+          \texttt{vcf\_creation\_seconds} as part of the end-to-end runtime.
+\end{enumerate}
+
+Panel-mode runtime is not directly comparable with whole-genome BAM runtime as
+an identical computational task, because the panel workflow deliberately avoids
+whole-genome polymorphic-site discovery.
+
+Likewise, direct VCF input excludes the upstream BAM-to-VCF cost, whereas
+\texttt{--preprocess\_vcf} includes it.
+
+\section{Interpretation of the Beta-Binomial extension}
+
+The Beta-Binomial extension addresses extra-Binomial variation by allowing
+site-specific allele probabilities to vary around each component mean.
+A positive $\rho$ increases the conditional variance without changing the
+conditional mean $T_i\pi_j$.
+
+This flexibility can improve likelihood and information-criterion fit when
+the observed counts are more variable than a Binomial model permits. However,
+the dispersion parameter can also absorb variation that the Binomial model
+might represent as an additional mixture component. Therefore, improved
+Beta-Binomial BIC or residual dispersion does not automatically imply more
+accurate recovery of the biological number of strains.
+
+For this reason, the Binomial model remains the natural default when the
+primary goal is strain-number and abundance inference under the
+strain-specific-marker framework, while the Beta-Binomial model provides an
+explicit overdispersion extension and sensitivity analysis.
+
+In the diagnostics-enabled script, $\rho$ and $\widehat{\phi}$ have different
+roles. The common $\rho$ is a fitted Beta-Binomial model parameter that inflates
+the conditional variance. In contrast, $\widehat{\phi}$ is a posterior-weighted
+Pearson residual diagnostic computed after fitting the selected model. Thus,
+$\widehat{\phi}$ can be reported for both Binomial and Beta-Binomial fits,
+whereas $\rho$ is defined only for the Beta-Binomial model.
+
+\section{Important practical notes}
+
+\begin{itemize}[leftmargin=*]
+    \item \textbf{Reference contig naming:} BAM, VCF, panel, and
+          \texttt{--genome\_name} must use compatible contig names.
+    \item \textbf{Reference FASTA:} the current code expects a single reference
+          sequence when reading the FASTA with Biopython.
+    \item \textbf{Indexed BAM:} whole-genome and panel BAM pileup require an
+          indexed BAM. If the index is missing, create it with
+          \texttt{samtools index sample.bam}. Reusing an existing
+          \texttt{polymorphic\_sites.txt} avoids a new whole-genome pileup.
+    \item \textbf{VCF allele depths:} direct VCF analysis requires
+          \texttt{FORMAT/AD}; genotype calls alone are not sufficient.
+    \item \textbf{Panel coordinates:} panel positions are 1-based.
+    \item \textbf{Reference-specific panels:} when changing the mapping reference,
+          panel coordinates should be lifted to the corresponding reference
+          coordinate system rather than reusing the same numerical positions.
+    \item \textbf{Threshold semantics:} \texttt{--min\_threshold} is applied to
+          both $\boldsymbol{\pi}$ and $\boldsymbol{\alpha}$ after model selection.
+    \item \textbf{No post-hoc component deletion:} threshold failure causes
+          fallback to an already-fitted smaller model.
+    \item \textbf{Sequential rather than exhaustive selection:} the search stops
+          at the first information-criterion non-improvement.
+    \item \textbf{Model-specific BIC penalty:} use $2m-2$ parameters for the
+          Binomial model and $2m-1$ for the common-$\rho$ Beta-Binomial model.
+\end{itemize}
+
+\section{Quick reference}
+
+\begin{longtable}{p{0.23\textwidth} p{0.31\textwidth} p{0.37\textwidth}}
+\toprule
+Goal & Required options & Notes\\
+\midrule
+\endfirsthead
+\toprule
+Goal & Required options & Notes\\
+\midrule
+\endhead
+Whole-genome BAM &
+\texttt{--bam\_file\_loc DIR} &
+No panel supplied.\\
+
+Direct VCF &
+\texttt{--vcf\_file\_loc DIR} &
+Requires \texttt{FORMAT/AD}.\\
+
+BAM panel &
+\texttt{--bam\_file\_loc DIR --panel\_file FILE} &
+Queries only panel coordinates.\\
+
+VCF panel &
+\texttt{--vcf\_file\_loc DIR --panel\_file FILE} &
+Filters VCF records to the panel.\\
+
+BAM-to-VCF &
+\texttt{--bam\_file\_loc DIR --preprocess\_vcf} &
+BCFtools preprocessing included in total runtime.\\
+
+Binomial &
+\texttt{--model binomial} &
+Default model; constrained EM.\\
+
+Beta-Binomial &
+\texttt{--model beta-binomial} &
+Common $\rho$; direct likelihood optimization.\\
+
+Dispersion diagnostics &
+\texttt{scripts/strainsolver.py} &
+Writes selected-model $\widehat{\phi}$ and, for Beta-Binomial, fitted $\rho$.\\
+
+Manuscript thresholds &
+\texttt{--min\_threshold 0.05 --alt\_frac\_threshold 0.10} &
+Must be supplied explicitly because these differ from the software defaults.\\
+
+Sequential BIC &
+\texttt{--criterion bic --max\_k 4} &
+Starts at $m=2$ and stops at first non-improvement.\\
+\bottomrule
+\end{longtable}
+
+\section{Summary}
+
+The unified StrainSolver implementation separates \emph{how allele counts are
+obtained} from \emph{how those counts are modeled}. BAM, VCF, and panel
+workflows all lead to a common site-wise count representation, after which the
+user can choose either the constrained Binomial model or the common-dispersion
+Beta-Binomial extension.
+
+The key design features are:
+
+\begin{enumerate}[leftmargin=*]
+    \item simplex constraints on both $\boldsymbol{\pi}$ and
+          $\boldsymbol{\alpha}$;
+    \item automatic sequential information-criterion selection of mixture
+          dimension;
+    \item threshold-based fallback to an already-fitted lower-dimensional model;
+    \item interchangeable BAM, VCF, and SNP-panel input representations;
+    \item an optional common-$\rho$ Beta-Binomial extension for extra-Binomial
+          variation;
+    \item detailed output and runtime diagnostics for reproducible benchmarking.
+\end{enumerate}
+
+\end{document}

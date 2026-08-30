@@ -1,0 +1,6 @@
+numpy
+scipy
+biopython
+jenkspy
+scikit-learn
+pysam
